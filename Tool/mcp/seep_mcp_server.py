@@ -223,8 +223,13 @@ server = MCPServer(
 # ---------------------------------------------------------------------------
 # 辅助函数
 # ---------------------------------------------------------------------------
-def _run_cmd(cmd: List[str], cwd: Optional[str] = None, timeout: int = 60) -> str:
-    """运行外部命令并返回标准输出或捕获错误"""
+def _run_cmd_detail(
+    cmd: List[str],
+    cwd: Optional[str] = None,
+    timeout: int = 60,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[int, str, str]:
+    """运行外部命令并返回 (returncode, stdout, stderr)；超时或异常时 returncode 为 -1。"""
     try:
         proc = subprocess.run(
             cmd,
@@ -236,22 +241,66 @@ def _run_cmd(cmd: List[str], cwd: Optional[str] = None, timeout: int = 60) -> st
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=cwd,
+            env=env,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout
+            timeout=timeout,
         )
-        out = (proc.stdout or "").strip()
-        err = (proc.stderr or "").strip()
-        if proc.returncode != 0 and not out:
-            return f"[ERROR code {proc.returncode}]: {err}"
-        if out and err:
-            return f"{out}\n[STDERR]: {err}"
-        return out or err or "[Success, no output]"
+        return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
     except subprocess.TimeoutExpired:
-        return f"[ERROR]: Command timed out after {timeout} seconds."
+        return -1, "", f"[ERROR]: Command timed out after {timeout} seconds."
     except Exception as e:
-        return f"[ERROR]: Exception executing command: {str(e)}"
+        return -1, "", f"[ERROR]: Exception executing command: {str(e)}"
+
+
+def _format_cmd_output(out: str, err: str) -> str:
+    """合并命令的 stdout 与 stderr。"""
+    if out and err:
+        return f"{out}\n[STDERR]: {err}"
+    return out or err or ""
+
+
+def _format_cmd_error(rc: int, detail: str, prefix: str = "") -> str:
+    """构造以 [ERROR...] 开头的统一失败信息。"""
+    if detail.startswith("[ERROR"):
+        return detail if not prefix else f"{detail}\n{prefix}"
+    code_tag = f" code {rc}" if rc not in (0, -1) else ""
+    body = f"{prefix}\n{detail}" if (prefix and detail) else (prefix or detail or "Command failed")
+    return f"[ERROR{code_tag}]: {body}"
+
+
+def _remove_if_empty_dir(path: str) -> None:
+    """删除失败后残留的空输出目录树；只要树里还有任何文件或符号链接就整体保留。"""
+    root = Path(path)
+    if root.is_symlink() or not root.is_dir():
+        return
+    for p in root.rglob("*"):
+        if not p.is_dir():
+            return
+    for d in sorted(
+        (p for p in root.rglob("*") if p.is_dir()),
+        key=lambda p: len(p.parts),
+        reverse=True,
+    ):
+        try:
+            d.rmdir()
+        except OSError:
+            pass
+    try:
+        root.rmdir()
+    except OSError:
+        pass
+
+
+def _run_cmd(cmd: List[str], cwd: Optional[str] = None, timeout: int = 60) -> str:
+    """运行外部命令并返回标准输出或捕获错误"""
+    rc, out, err = _run_cmd_detail(cmd, cwd=cwd, timeout=timeout)
+    if rc == -1 and err.startswith("[ERROR]:") and not out:
+        return err
+    if rc != 0 and not out:
+        return f"[ERROR code {rc}]: {err}"
+    return _format_cmd_output(out, err) or "[Success, no output]"
 
 def _clean_r2_output(text: str) -> str:
     """移除 ANSI 颜色控制字符"""
@@ -1012,8 +1061,33 @@ def seep_apk_decompile(apk_path: str, output_dir: Optional[str] = None, deobfusc
         cmd.append("--deobf")
     cmd.append(os.path.abspath(apk_path))
 
-    out = _run_cmd(cmd, timeout=300)
-    return f"Decompilation finished.\nOutput directory: {output_dir}\nLog: {out[:500]}..."
+    env = None
+    if not os.environ.get("JAVA_HOME") and os.path.isabs(java_path):
+        java_home = str(Path(java_path).resolve().parent.parent)
+        if os.path.isdir(java_home):
+            env = {**os.environ, "JAVA_HOME": java_home}
+
+    rc, out, err = _run_cmd_detail(cmd, timeout=300, env=env)
+    log_text = _format_cmd_output(out, err)
+
+    out_root = Path(output_dir)
+    java_files = list(out_root.rglob("*.java")) if out_root.is_dir() else []
+    if rc != 0 or not java_files:
+        _remove_if_empty_dir(output_dir)
+        reason = (
+            f"JADX failed (exit code {rc})"
+            if rc != 0
+            else f"JADX produced no .java output under {output_dir}"
+        )
+        detail = f"Log: {log_text[:800]}" if log_text else ""
+        return _format_cmd_error(rc, detail, prefix=reason)
+
+    return (
+        f"Decompilation finished.\n"
+        f"Output directory: {output_dir}\n"
+        f"Java files: {len(java_files)}\n"
+        f"Log: {log_text[:500]}..."
+    )
 
 @server.tool()
 def seep_apk_unpack(apk_path: str, output_dir: Optional[str] = None, no_src: bool = False) -> str:
@@ -1040,8 +1114,29 @@ def seep_apk_unpack(apk_path: str, output_dir: Optional[str] = None, no_src: boo
         cmd.append("-s")
     cmd.extend(["-o", output_dir, os.path.abspath(apk_path)])
 
-    out = _run_cmd(cmd, timeout=300)
-    return f"Apktool unpack finished.\nOutput directory: {output_dir}\nLog: {out[:500]}..."
+    rc, out, err = _run_cmd_detail(cmd, timeout=300)
+    log_text = _format_cmd_output(out, err)
+
+    out_root = Path(output_dir)
+    manifest_exists = (out_root / "AndroidManifest.xml").is_file()
+    smali_files = list(out_root.rglob("*.smali")) if out_root.is_dir() else []
+    if rc != 0 or (not manifest_exists and not smali_files):
+        _remove_if_empty_dir(output_dir)
+        reason = (
+            f"Apktool failed (exit code {rc})"
+            if rc != 0
+            else f"Apktool produced no unpacked output under {output_dir}"
+        )
+        detail = f"Log: {log_text[:800]}" if log_text else ""
+        return _format_cmd_error(rc, detail, prefix=reason)
+
+    return (
+        f"Apktool unpack finished.\n"
+        f"Output directory: {output_dir}\n"
+        f"AndroidManifest.xml: {'present' if manifest_exists else 'missing'}\n"
+        f"Smali files: {len(smali_files)}\n"
+        f"Log: {log_text[:500]}..."
+    )
 
 @server.tool()
 def seep_apk_smali_search(directory: str, pattern: str, case_sensitive: bool = False, limit: int = 50) -> str:
@@ -1210,7 +1305,10 @@ def seep_apkid_scan(apk_path: str) -> str:
     if not exe:
         return "[ERROR]: APKiD 未安装。请运行 Tool/scripts/android/install-android-toolbox.ps1 -Only apkid"
 
-    raw = _run_cmd([exe, "-j", os.path.abspath(apk_path)], timeout=300)
+    rc, out, err = _run_cmd_detail([exe, "-j", os.path.abspath(apk_path)], timeout=300)
+    raw = _format_cmd_output(out, err)
+    if rc != 0:
+        return _format_cmd_error(rc, _clean_r2_output(raw))
     start = raw.find("{")
     if start < 0:
         return _clean_r2_output(raw)
@@ -1269,7 +1367,6 @@ def seep_aotopsy(target_path: str, action: str = "find-libapp", keyword: Optiona
 
     target = os.path.abspath(target_path)
     out_dir = os.path.join(os.path.dirname(target), os.path.splitext(os.path.basename(target))[0] + ".aotopsy")
-    os.makedirs(out_dir, exist_ok=True)
     is_apk = target.lower().endswith((".apk", ".aab", ".apks"))
 
     lib_path = target
@@ -1279,10 +1376,25 @@ def seep_aotopsy(target_path: str, action: str = "find-libapp", keyword: Optiona
         # 调用方用错了 action —— 直接按单文件全量分析（doctor）走，并说明原因。
         action = "doctor"
 
+    valid_actions = ("find-libapp", "doctor", "signal", "strings", "export-dart")
+    if action not in valid_actions:
+        return (
+            f"[ERROR]: 未知 action: {action}"
+            "（可选 find-libapp / doctor / signal / strings / export-dart；"
+            "find-libapp 仅用于 APK/AAB，原始 libapp.so 请用 doctor / signal / strings / export-dart）"
+        )
+    if action == "strings" and not keyword:
+        return "[ERROR]: action=strings 需要 keyword 参数"
+
     if is_apk:
-        _run_cmd([exe, "find-libapp", "-apk", target, "-out", out_dir], timeout=300)
+        os.makedirs(out_dir, exist_ok=True)
+        rc, out, err = _run_cmd_detail([exe, "find-libapp", "-apk", target, "-out", out_dir], timeout=300)
+        raw = _clean_r2_output(_format_cmd_output(out, err))
         json_candidates = glob.glob(os.path.join(out_dir, "*_find_libapp.json"))
-        if not json_candidates:
+        if rc != 0 or not json_candidates:
+            _remove_if_empty_dir(out_dir)
+            if rc != 0:
+                return _format_cmd_error(rc, raw, prefix="Aotopsy find-libapp 失败")
             return "[ERROR]: Aotopsy 未生成 find_libapp.json（该 APK 可能不是 Flutter 应用）"
         with open(json_candidates[0], "r", encoding="utf-8") as fh:
             info = json.load(fh)
@@ -1298,26 +1410,49 @@ def seep_aotopsy(target_path: str, action: str = "find-libapp", keyword: Optiona
                     with zf.open(info["best"]["path_in_apk"]) as src, open(lib_path, "wb") as dst:
                         shutil.copyfileobj(src, dst)
             except Exception as e:
+                _remove_if_empty_dir(out_dir)
                 return f"[ERROR]: 抽取 libapp.so 失败: {e}"
 
     if action == "doctor":
-        return _clean_r2_output(_run_cmd([exe, "doctor", lib_path], timeout=600))
+        rc, out, err = _run_cmd_detail([exe, "doctor", lib_path], timeout=600)
+        raw = _clean_r2_output(_format_cmd_output(out, err))
+        if rc != 0:
+            _remove_if_empty_dir(out_dir)
+            return _format_cmd_error(rc, raw)
+        return raw or "[Success, no output]"
     if action == "signal":
-        out = _run_cmd([exe, "signal", lib_path, "--out", os.path.join(out_dir, "signal")], timeout=1800)
-        return _clean_r2_output(out) + f"\n[产物] {os.path.join(out_dir, 'signal')}"
+        os.makedirs(out_dir, exist_ok=True)
+        sig_dir = os.path.join(out_dir, "signal")
+        rc, out, err = _run_cmd_detail([exe, "signal", lib_path, "--out", sig_dir], timeout=1800)
+        raw = _clean_r2_output(_format_cmd_output(out, err))
+        has_files = os.path.isdir(sig_dir) and any(p.is_file() for p in Path(sig_dir).rglob("*"))
+        if rc != 0 or not has_files:
+            _remove_if_empty_dir(sig_dir)
+            _remove_if_empty_dir(out_dir)
+            prefix = "Aotopsy signal 失败" if rc != 0 else f"Aotopsy signal 未产生任何输出 under {sig_dir}"
+            return _format_cmd_error(rc, raw, prefix=prefix)
+        return raw + f"\n[产物] {sig_dir}"
     if action == "strings":
-        if not keyword:
-            return "[ERROR]: action=strings 需要 keyword 参数"
-        return _clean_r2_output(_run_cmd([exe, "_debug", "strings", "--lib", lib_path, "--find", keyword, "--xref"], timeout=600))
+        rc, out, err = _run_cmd_detail([exe, "_debug", "strings", "--lib", lib_path, "--find", keyword, "--xref"], timeout=600)
+        raw = _clean_r2_output(_format_cmd_output(out, err))
+        if rc != 0:
+            _remove_if_empty_dir(out_dir)
+            return _format_cmd_error(rc, raw)
+        return raw or "[Success, no output]"
     if action == "export-dart":
-        out = _run_cmd([exe, "export-dart", "--lib", lib_path, "--out", os.path.join(out_dir, "dart_src")], timeout=3600)
-        return _clean_r2_output(out) + f"\n[产物] {os.path.join(out_dir, 'dart_src')}"
+        os.makedirs(out_dir, exist_ok=True)
+        dart_dir = os.path.join(out_dir, "dart_src")
+        rc, out, err = _run_cmd_detail([exe, "export-dart", "--lib", lib_path, "--out", dart_dir], timeout=3600)
+        raw = _clean_r2_output(_format_cmd_output(out, err))
+        has_files = os.path.isdir(dart_dir) and any(p.is_file() for p in Path(dart_dir).rglob("*"))
+        if rc != 0 or not has_files:
+            _remove_if_empty_dir(dart_dir)
+            _remove_if_empty_dir(out_dir)
+            prefix = "Aotopsy export-dart 失败" if rc != 0 else f"Aotopsy export-dart 未产生任何输出 under {dart_dir}"
+            return _format_cmd_error(rc, raw, prefix=prefix)
+        return raw + f"\n[产物] {dart_dir}"
 
-    return (
-        f"[ERROR]: 未知 action: {action}"
-        "（可选 find-libapp / doctor / signal / strings / export-dart；"
-        "find-libapp 仅用于 APK/AAB，原始 libapp.so 请用 doctor / signal / strings / export-dart）"
-    )
+    return f"[ERROR]: 未知 action: {action}"
 
 
 # ---------------------------------------------------------------------------
