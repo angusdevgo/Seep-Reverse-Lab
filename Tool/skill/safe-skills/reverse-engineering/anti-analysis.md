@@ -582,7 +582,8 @@ Beyond basic switch-case (see patterns.md): modern OLLVM variants use:
 # (x | y) & ~(x & y) == x ^ y
 
 # SiMBA tool for automated simplification:
-# pip install simba-simplifier
+# Get it from https://github.com/DenuvoSoftwareSolutions/SiMBA (run from its repository);
+# Never install `simba-simplifier` from PyPI: that name is an unrelated quarantined placeholder.
 from simba import simplify_mba
 expr = "(a | b) + (a & b) - (~a & b)"
 print(simplify_mba(expr))  # → a
