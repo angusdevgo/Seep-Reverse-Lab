@@ -1,52 +1,19 @@
-// Sync ../kb into site/kb before dev/build.
-// Windows junctions break Vite's module resolution for VitePress pages,
-// so we copy instead. Copies only when the source tree is newer.
-import { existsSync, rmSync, cpSync, statSync, lstatSync, readdirSync } from 'node:fs'
+// Publish only the canonical validator's declared KB snapshot. No installs,
+// network access or package hooks: Python shares the desktop/MCP v1 contract.
+import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 
-const siteRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
-const kbLink = path.join(siteRoot, 'kb')
-const kbSource = path.resolve(siteRoot, '..', 'kb')
+const defaultSiteRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+const generator = path.resolve(defaultSiteRoot, '..', 'scripts', 'misc', 'gen_vitepress_sidebar.py')
 
-function newestMtime(dir) {
-  let newest = 0
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name)
-    if (entry.isDirectory()) {
-      newest = Math.max(newest, newestMtime(full))
-    } else {
-      newest = Math.max(newest, statSync(full).mtimeMs)
-    }
-  }
-  return newest
+export function ensureKnowledge({ siteRoot = defaultSiteRoot, kbSource = path.resolve(siteRoot, '..', 'kb'), python = process.env.PYTHON || 'python' } = {}) {
+  const result = spawnSync(python, [generator, '--sync-kb', '--kb-source', kbSource, '--site-root', siteRoot], {
+    stdio: 'inherit',
+    windowsHide: true,
+  })
+  if (result.error) throw result.error
+  if (result.status !== 0) throw new Error('Knowledge validation/publication failed; no unvalidated copy fallback is allowed')
 }
 
-// Windows junctions break Vite's module resolution for VitePress pages:
-// treat any symlink/junction as stale and rebuild as a real directory.
-const isLink = () => {
-  try {
-    return lstatSync(kbLink).isSymbolicLink()
-  } catch {
-    return false
-  }
-}
-
-const needsCopy = () => {
-  if (!existsSync(kbLink) || isLink()) return true
-  try {
-    const st = statSync(kbLink)
-    if (!st.isDirectory()) return true
-  } catch {
-    return true
-  }
-  return newestMtime(kbSource) > newestMtime(kbLink)
-}
-
-if (needsCopy()) {
-  rmSync(kbLink, { recursive: true, force: true })
-  cpSync(kbSource, kbLink, { recursive: true, force: true })
-  console.log(`synced kb/ -> ${kbLink}`)
-} else {
-  console.log('kb/ is up to date')
-}
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) ensureKnowledge()
